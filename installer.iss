@@ -1,5 +1,5 @@
 #define MyAppName "ZFontVN"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "1.1.0"
 #define MyAppExeName "ZFontVN.exe"
 #define MenuLabel "Viet hoa bang ZFontVN"
 
@@ -7,6 +7,8 @@
 AppId={{8F4C2A1E-6D3B-4A9E-9C12-5E7B8D4F1A20}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
