@@ -21,6 +21,20 @@ fn render_svg_rgba(tree: &resvg::usvg::Tree, size: u32) -> Vec<u8> {
     rgba
 }
 
+#[cfg(target_os = "windows")]
+fn embed_windows_icon(ico_path: &std::path::Path) {
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon(ico_path.to_str().expect("invalid ico path"))
+        .set("ProductName", "ZFontVN")
+        .set("FileDescription", "ZFontVN")
+        .set("InternalName", "ZFontVN.exe")
+        .set("OriginalFilename", "ZFontVN.exe");
+    res.compile().expect("failed to compile Windows resource");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn embed_windows_icon(_ico_path: &std::path::Path) {}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/logo.svg");
     println!("cargo:rerun-if-changed=build.rs");
@@ -50,13 +64,5 @@ fn main() {
     fs::write(out_dir.join("window_icon_64.rgba"), win_rgba)
         .expect("failed to write window_icon_64.rgba");
 
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let mut res = winresource::WindowsResource::new();
-        res.set_icon(ico_path.to_str().expect("invalid ico path"))
-            .set("ProductName", "ZFontVN")
-            .set("FileDescription", "ZFontVN")
-            .set("InternalName", "ZFontVN.exe")
-            .set("OriginalFilename", "ZFontVN.exe");
-        res.compile().expect("failed to compile Windows resource");
-    }
+    embed_windows_icon(&ico_path);
 }

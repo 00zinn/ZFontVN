@@ -12,12 +12,20 @@ skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
 write-fonts = { version = "0.56.0", features = ["read"] }
 kurbo = "0.13.1"
 wuff = "0.2.10"
+
+[target.'cfg(windows)'.dependencies]
 winreg = "0.56.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["x11", "wayland"] }
+rfd = { version = "0.18.0", default-features = false, features = ["gtk3"] }
 
 [build-dependencies]
 resvg = { version = "0.51.0", default-features = false }
 tiny-skia = "0.12.0"
 ico = "0.6.0"
+
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"
 
 [profile.release]

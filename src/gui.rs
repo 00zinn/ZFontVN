@@ -1864,12 +1864,27 @@ fn draw_bezpath_on_canvas(
 fn build_system_font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
 
+    #[cfg(target_os = "windows")]
+    let ui_candidates = [
+        ("sys_segoeui", "C:\\Windows\\Fonts\\segoeui.ttf"),
+        ("sys_arial", "C:\\Windows\\Fonts\\arial.ttf"),
+        ("sys_tahoma", "C:\\Windows\\Fonts\\tahoma.ttf"),
+    ];
+    #[cfg(target_os = "macos")]
+    let ui_candidates = [
+        ("sys_sfns", "/System/Library/Fonts/SFNS.ttf"),
+        ("sys_arial", "/System/Library/Fonts/Supplemental/Arial.ttf"),
+        ("sys_helv", "/Library/Fonts/Arial.ttf"),
+    ];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let ui_candidates = [
+        ("sys_noto", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+        ("sys_dejavu", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ("sys_liberation", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+    ];
+
     let mut ui_keys: Vec<String> = Vec::new();
-    for (key, path) in [
-        ("win_segoeui", "C:\\Windows\\Fonts\\segoeui.ttf"),
-        ("win_arial", "C:\\Windows\\Fonts\\arial.ttf"),
-        ("win_tahoma", "C:\\Windows\\Fonts\\tahoma.ttf"),
-    ] {
+    for (key, path) in ui_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data
@@ -1883,11 +1898,24 @@ fn build_system_font_definitions() -> FontDefinitions {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    let mono_candidates = [
+        ("sys_consolas", "C:\\Windows\\Fonts\\consola.ttf"),
+        ("sys_lucon", "C:\\Windows\\Fonts\\lucon.ttf"),
+    ];
+    #[cfg(target_os = "macos")]
+    let mono_candidates = [
+        ("sys_menlo", "/System/Library/Fonts/Menlo.ttc"),
+        ("sys_monaco", "/System/Library/Fonts/Monaco.ttf"),
+    ];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mono_candidates = [
+        ("sys_dejavumono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+        ("sys_libmono", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
+    ];
+
     let mut mono_keys: Vec<String> = Vec::new();
-    for (key, path) in [
-        ("win_consolas", "C:\\Windows\\Fonts\\consola.ttf"),
-        ("win_lucon", "C:\\Windows\\Fonts\\lucon.ttf"),
-    ] {
+    for (key, path) in mono_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data

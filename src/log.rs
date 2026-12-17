@@ -1,10 +1,10 @@
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use winreg::enums::HKEY_LOCAL_MACHINE;
-use winreg::RegKey;
-
+#[cfg(target_os = "windows")]
 fn local_offset_seconds() -> i64 {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
     static OFFSET: OnceLock<i64> = OnceLock::new();
     *OFFSET.get_or_init(|| {
         RegKey::predef(HKEY_LOCAL_MACHINE)
@@ -13,6 +13,12 @@ fn local_offset_seconds() -> i64 {
             .map(|bias| -(bias as i32 as i64) * 60)
             .unwrap_or(0)
     })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_offset_seconds() -> i64 {
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| 0)
 }
 
 pub fn current_hms() -> String {

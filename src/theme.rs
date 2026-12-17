@@ -119,9 +119,29 @@ impl ThemeMode {
 }
 
 fn config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(|base| PathBuf::from(base).join("ZFontVN").join("config.ini"))
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .map(|base| PathBuf::from(base).join("ZFontVN").join("config.ini"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("ZFontVN")
+                .join("config.ini")
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|base| base.join("ZFontVN").join("config.ini"))
+    }
 }
 
 pub fn load_theme() -> ThemeMode {

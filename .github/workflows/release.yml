@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows
+          - os: macos-latest
+            target: macos
+          - os: ubuntu-latest
+            target: linux
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libssl-dev \
+            libgtk-3-dev
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Windows
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "target\release\ZFontVN.exe" "ZFontVN.exe" -Force
+          Copy-Item "ZFontVN.exe" "release-assets\ZFontVN.exe" -Force
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress | Out-Null
+            $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if ($iscc) {
+            & $iscc installer.iss
+            Copy-Item "dist\ZFontVN_Setup.exe" "release-assets\ZFontVN_Setup.exe" -Force
+          }
+          Get-ChildItem release-assets -File | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Set-Content "release-assets\SHA256-windows.txt" -Encoding ascii
+
+      - name: Package macOS
+        if: matrix.target == 'macos'
+        run: |
+          mkdir -p release-assets ZFontVN.app/Contents/MacOS
+          cp target/release/ZFontVN ZFontVN.app/Contents/MacOS/ZFontVN
+          chmod +x ZFontVN.app/Contents/MacOS/ZFontVN
+          cat <<'EOF' > ZFontVN.app/Contents/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>ZFontVN</string>
+            <key>CFBundleExecutable</key>
+            <string>ZFontVN</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.00zinn.zfontvn</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          ditto -c -k --sequesterRsrc --keepParent ZFontVN.app release-assets/ZFontVN-macOS.zip
+          (cd release-assets && shasum -a 256 ZFontVN-macOS.zip > SHA256-macos.txt)
+
+      - name: Package Linux
+        if: matrix.target == 'linux'
+        run: |
+          mkdir -p release-assets stage
+          cp target/release/ZFontVN stage/ZFontVN
+          chmod +x stage/ZFontVN
+          tar -czf release-assets/ZFontVN-Linux.tar.gz -C stage ZFontVN
+          (cd release-assets && sha256sum ZFontVN-Linux.tar.gz > SHA256-linux.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.target }}
+          path: release-assets/*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: Merge SHA256SUMS
+        run: |
+          cat all-assets/SHA256-*.txt > all-assets/SHA256SUMS.txt
+          rm -f all-assets/SHA256-*.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: all-assets/*
+          generate_release_notes: true
