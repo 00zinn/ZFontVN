@@ -1,0 +1,15 @@
+target/
+dist/
+*.pdb
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+/*.ttf
+/*.otf
+/*.woff
+/*.woff2
+/*.ttc
+*_VN.ttf
+/*.exe
