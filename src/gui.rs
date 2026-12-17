@@ -4,15 +4,15 @@ use std::time::Instant;
 
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
-    FontId, Frame, Key, Margin, Modifiers, Painter, Pos2, Rect, Response, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2, Visuals,
+    self, emath, Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions,
+    FontFamily, FontId, Frame, Id, Key, Margin, Modifiers, Painter, Pos2, Rect, Response,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2, Visuals,
 };
 use kurbo::{BezPath, PathEl, Point};
 
 use crate::font_engine::{path_bbox, translate_path, CharStatus, FontContainer, FontProject};
 use crate::log::Logger;
-use crate::theme::{load_config, save_config, Lang, Palette, ThemeMode};
+use crate::theme::{lerp_color, load_theme, save_theme, scale_alpha, Palette, ThemeMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivePart {
@@ -28,6 +28,7 @@ enum TabAction {
 }
 
 struct FontTab {
+    id: u64,
     path: PathBuf,
     name: String,
     subfont: u32,
@@ -41,12 +42,14 @@ struct FontTab {
     preview_font: Option<Arc<FontData>>,
     pending_ready: bool,
     preview_ready: bool,
+    anim_inited: bool,
 }
 
 impl FontTab {
     fn new(id: u64, path: PathBuf, subfont: u32, total_sub: usize, project: FontProject) -> Self {
         let name: String = project.full_name.chars().take(24).collect();
         let mut tab = Self {
+            id,
             path,
             name,
             subfont,
@@ -60,6 +63,7 @@ impl FontTab {
             preview_font: None,
             pending_ready: false,
             preview_ready: false,
+            anim_inited: false,
         };
         tab.sync_active_part();
         tab
@@ -86,50 +90,51 @@ impl FontTab {
 
 pub struct FontVnApp {
     logger: Logger,
+    logger_seen_count: usize,
     base_fonts: FontDefinitions,
     theme: ThemeMode,
-    lang: Lang,
+    last_theme_t: f32,
     preview_text: String,
     tabs: Vec<FontTab>,
     active_tab: usize,
     next_tab_id: u64,
     drag_target: Option<ActivePart>,
     drag_accum: Vec2,
+    last_canvas_key: Option<(u64, usize)>,
+    canvas_anim_inited: bool,
+    auto_flash_trigger: bool,
 }
 
 impl FontVnApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         let base_fonts = build_system_font_definitions();
         cc.egui_ctx.set_fonts(base_fonts.clone());
-        let (theme, lang) = load_config();
+        let theme = load_theme();
+        let initial_t = if theme == ThemeMode::Light { 1.0 } else { 0.0 };
+        cc.egui_ctx
+            .animate_bool_with_time(Id::unique("zfontvn_theme_t"), theme == ThemeMode::Light, 0.0);
         apply_theme_style(&cc.egui_ctx, theme.palette());
 
         let mut logger = Logger::new();
-        logger.info(match lang {
-            Lang::Vi => "Khoi dong ZFontVN",
-            Lang::En => "Started ZFontVN",
-        });
-
-        let preview_text = match lang {
-            Lang::Vi => {
-                "Tiếng Việt: Ă Â Đ Ê Ô Ơ Ư ă â đ ê ô ơ ư Ấ Ầ Ẩ Ẫ Ậ Ớ Ờ Ở Ỡ Ợ Ứ Ừ Ử Ữ Ự".to_string()
-            }
-            Lang::En => {
-                "Preview: Ă Â Đ Ê Ô Ơ Ư ă â đ ê ô ơ ư Ấ Ầ Ẩ Ẫ Ậ Ớ Ờ Ở Ỡ Ợ Ứ Ừ Ử Ữ Ự".to_string()
-            }
-        };
+        logger.info("Khoi dong ZFontVN");
 
         let mut app = Self {
             logger,
+            logger_seen_count: 0,
             base_fonts,
             theme,
-            lang,
-            preview_text,
+            last_theme_t: initial_t,
+            preview_text:
+                "Tiếng Việt: Ă Â Đ Ê Ô Ơ Ư ă â đ ê ô ơ ư Ấ Ầ Ẩ Ẫ Ậ Ớ Ờ Ở Ỡ Ợ Ứ Ừ Ử Ữ Ự"
+                    .to_string(),
             tabs: Vec::new(),
             active_tab: 0,
             next_tab_id: 1,
             drag_target: None,
             drag_accum: Vec2::ZERO,
+            last_canvas_key: None,
+            canvas_anim_inited: false,
+            auto_flash_trigger: false,
         };
 
         if let Some(p) = initial_path {
@@ -137,6 +142,20 @@ impl FontVnApp {
         }
 
         app
+    }
+
+    fn current_palette(&mut self, ctx: &egui::Context) -> Palette {
+        let t = ctx.animate_bool_with_time(
+            Id::unique("zfontvn_theme_t"),
+            self.theme == ThemeMode::Light,
+            0.20,
+        );
+        let pal = Palette::lerp(ThemeMode::Dark.palette(), ThemeMode::Light.palette(), t);
+        if (t - self.last_theme_t).abs() > 1e-4 {
+            apply_theme_style(ctx, pal);
+            self.last_theme_t = t;
+        }
+        pal
     }
 
     fn apply_fonts(&mut self, ctx: &egui::Context) {
@@ -167,13 +186,9 @@ impl FontVnApp {
         };
         match tab.project.build_ttf_bytes(None) {
             Ok(bytes) => tab.preview_font = Some(Arc::new(FontData::from_owned(bytes))),
-            Err(e) => {
-                let prefix = match self.lang {
-                    Lang::Vi => "Khong cap nhat duoc font xem thu",
-                    Lang::En => "Failed to update live preview font",
-                };
-                self.logger.warn(format!("{}: {}", prefix, e));
-            }
+            Err(e) => self
+                .logger
+                .warn(format!("Khong cap nhat duoc font xem thu: {}", e)),
         }
     }
 
@@ -209,20 +224,12 @@ impl FontVnApp {
                                     proj,
                                 ));
                                 let idx = self.tabs.len() - 1;
-                                self.logger.info(match self.lang {
-                                    Lang::Vi => format!(
-                                        "Mo tab: {} (font {}/{})",
-                                        sub.full_name,
-                                        sub.index + 1,
-                                        total
-                                    ),
-                                    Lang::En => format!(
-                                        "Opened tab: {} (font {}/{})",
-                                        sub.full_name,
-                                        sub.index + 1,
-                                        total
-                                    ),
-                                });
+                                self.logger.info(format!(
+                                    "Mo tab: {} (font {}/{})",
+                                    sub.full_name,
+                                    sub.index + 1,
+                                    total
+                                ));
                                 self.build_tab_preview(idx);
                                 last = Some(idx);
                             }
@@ -244,10 +251,7 @@ impl FontVnApp {
             return;
         }
         let removed = self.tabs.remove(idx);
-        self.logger.info(match self.lang {
-            Lang::Vi => format!("Dong tab: {}", removed.name),
-            Lang::En => format!("Closed tab: {}", removed.name),
-        });
+        self.logger.info(format!("Dong tab: {}", removed.name));
         if self.tabs.is_empty() {
             self.active_tab = 0;
         } else if self.active_tab >= self.tabs.len() {
@@ -270,25 +274,20 @@ impl FontVnApp {
     fn action_auto_vietnamize(&mut self, ctx: &egui::Context) {
         let idx = self.active_tab;
         let Some(tab) = self.tabs.get_mut(idx) else {
-            self.logger.warn(match self.lang {
-                Lang::Vi => "Chua mo file font de Viet hoa",
-                Lang::En => "No font open to localize",
-            });
+            self.logger.warn("Chua mo file font de Viet hoa");
             return;
         };
         tab.project.auto_vietnamize(&mut self.logger);
         tab.is_dirty = true;
         tab.sync_active_part();
+        self.auto_flash_trigger = true;
         self.refresh_tab(ctx, idx);
     }
 
     fn action_export_ttf(&mut self) {
         let idx = self.active_tab;
         let Some(tab) = self.tabs.get_mut(idx) else {
-            self.logger.warn(match self.lang {
-                Lang::Vi => "Chua mo file font de xuat",
-                Lang::En => "No font open to export",
-            });
+            self.logger.warn("Chua mo file font de xuat");
             return;
         };
         let default_out = tab.project.default_output_path(tab.total_sub);
@@ -309,30 +308,19 @@ impl FontVnApp {
                 Ok(bytes) => match std::fs::write(&save_path, &bytes) {
                     Ok(()) => {
                         tab.is_dirty = false;
-                        self.logger.info(match self.lang {
-                            Lang::Vi => format!(
-                                "Da xuat file: {} ({} bytes, tong thoi gian {} ms)",
-                                save_path.display(),
-                                bytes.len(),
-                                t0.elapsed().as_millis()
-                            ),
-                            Lang::En => format!(
-                                "Exported file: {} ({} bytes, total {} ms)",
-                                save_path.display(),
-                                bytes.len(),
-                                t0.elapsed().as_millis()
-                            ),
-                        });
+                        self.logger.info(format!(
+                            "Da xuat file: {} ({} bytes, tong thoi gian {} ms)",
+                            save_path.display(),
+                            bytes.len(),
+                            t0.elapsed().as_millis()
+                        ));
                     }
                     Err(e) => {
-                        self.logger.err(match self.lang {
-                            Lang::Vi => {
-                                format!("Khong the ghi file '{}': {}", save_path.display(), e)
-                            }
-                            Lang::En => {
-                                format!("Failed to write file '{}': {}", save_path.display(), e)
-                            }
-                        });
+                        self.logger.err(format!(
+                            "Khong the ghi file '{}': {}",
+                            save_path.display(),
+                            e
+                        ));
                     }
                 },
                 Err(e) => self.logger.err(e),
@@ -342,20 +330,15 @@ impl FontVnApp {
 
     fn action_export_all(&mut self) {
         if self.tabs.is_empty() {
-            self.logger.warn(match self.lang {
-                Lang::Vi => "Chua mo file font de xuat",
-                Lang::En => "No font open to export",
-            });
+            self.logger.warn("Chua mo file font de xuat");
             return;
         }
         let t0 = Instant::now();
         let total = self.tabs.len();
         let mut ok = 0usize;
         let mut failed = 0usize;
-        self.logger.info(match self.lang {
-            Lang::Vi => format!("Xuat tat ca: bat dau voi {} tab", total),
-            Lang::En => format!("Export all: starting {} tabs", total),
-        });
+        self.logger
+            .info(format!("Xuat tat ca: bat dau voi {} tab", total));
         for tab in self.tabs.iter_mut() {
             let out = tab.project.default_output_path(tab.total_sub);
             match tab.project.build_ttf_bytes(Some(&mut self.logger)) {
@@ -363,88 +346,42 @@ impl FontVnApp {
                     Ok(()) => {
                         ok += 1;
                         tab.is_dirty = false;
-                        self.logger.info(match self.lang {
-                            Lang::Vi => format!(
-                                "Da xuat '{}': {} ({} bytes)",
-                                tab.name,
-                                out.display(),
-                                bytes.len()
-                            ),
-                            Lang::En => format!(
-                                "Exported '{}': {} ({} bytes)",
-                                tab.name,
-                                out.display(),
-                                bytes.len()
-                            ),
-                        });
+                        self.logger.info(format!(
+                            "Da xuat '{}': {} ({} bytes)",
+                            tab.name,
+                            out.display(),
+                            bytes.len()
+                        ));
                     }
                     Err(e) => {
                         failed += 1;
-                        self.logger.err(match self.lang {
-                            Lang::Vi => format!("Khong the ghi file '{}': {}", out.display(), e),
-                            Lang::En => format!("Failed to write file '{}': {}", out.display(), e),
-                        });
+                        self.logger
+                            .err(format!("Khong the ghi file '{}': {}", out.display(), e));
                     }
                 },
                 Err(e) => {
                     failed += 1;
-                    self.logger.err(match self.lang {
-                        Lang::Vi => format!("Loi xuat '{}': {}", tab.name, e),
-                        Lang::En => format!("Export error '{}': {}", tab.name, e),
-                    });
+                    self.logger.err(format!("Loi xuat '{}': {}", tab.name, e));
                 }
             }
         }
-        self.logger.info(match self.lang {
-            Lang::Vi => format!(
-                "Xuat tat ca hoan tat: {} thanh cong, {} that bai, {} ms",
-                ok,
-                failed,
-                t0.elapsed().as_millis()
-            ),
-            Lang::En => format!(
-                "Export all finished: {} succeeded, {} failed, {} ms",
-                ok,
-                failed,
-                t0.elapsed().as_millis()
-            ),
-        });
+        self.logger.info(format!(
+            "Xuat tat ca hoan tat: {} thanh cong, {} that bai, {} ms",
+            ok,
+            failed,
+            t0.elapsed().as_millis()
+        ));
     }
 
-    fn toggle_theme(&mut self, ctx: &egui::Context) {
+    fn toggle_theme(&mut self) {
         self.theme = match self.theme {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
         };
-        apply_theme_style(ctx, self.theme.palette());
-        save_config(self.theme, self.lang);
-        self.logger.info(match (self.lang, self.theme) {
-            (Lang::Vi, ThemeMode::Dark) => "Chuyen giao dien: Toi",
-            (Lang::Vi, ThemeMode::Light) => "Chuyen giao dien: Sang",
-            (Lang::En, ThemeMode::Dark) => "Switched theme: Dark",
-            (Lang::En, ThemeMode::Light) => "Switched theme: Light",
-        });
-    }
-
-    fn toggle_lang(&mut self) {
-        self.lang = match self.lang {
-            Lang::Vi => {
-                if let Some(rest) = self.preview_text.strip_prefix("Tiếng Việt:") {
-                    self.preview_text = format!("Preview:{}", rest);
-                }
-                Lang::En
-            }
-            Lang::En => {
-                if let Some(rest) = self.preview_text.strip_prefix("Preview:") {
-                    self.preview_text = format!("Tiếng Việt:{}", rest);
-                }
-                Lang::Vi
-            }
-        };
-        save_config(self.theme, self.lang);
-        self.logger.info(match self.lang {
-            Lang::Vi => "Ngon ngu: Tieng Viet",
-            Lang::En => "Language: English",
+        save_theme(self.theme);
+        self.logger.info(match self.theme {
+            ThemeMode::Dark => "Chuyen giao dien: Toi",
+            ThemeMode::Light => "Chuyen giao dien: Sang",
         });
     }
 
@@ -457,17 +394,16 @@ impl FontVnApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.logger.info(match self.lang {
-                Lang::Vi => format!("Nhan {} file keo tha", dropped.len()),
-                Lang::En => format!("Received {} dropped file(s)", dropped.len()),
-            });
+            self.logger
+                .info(format!("Nhan {} file keo tha", dropped.len()));
             self.open_paths(ctx, dropped);
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let (open, close, prev, next) = ctx.input_mut(|i| {
-            let open = i.consume_key(Modifiers::CTRL, Key::O) || i.consume_key(Modifiers::CTRL, Key::T);
+            let open =
+                i.consume_key(Modifiers::CTRL, Key::O) || i.consume_key(Modifiers::CTRL, Key::T);
             let close = i.consume_key(Modifiers::CTRL, Key::W);
             let prev = i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
             let next = !prev && i.consume_key(Modifiers::CTRL, Key::Tab);
@@ -548,11 +484,19 @@ impl FontVnApp {
         }
     }
 
-    fn render_tab_bar(&mut self, ui: &mut Ui) {
+    fn render_tab_bar(&mut self, ui: &mut Ui, pal: &Palette) {
         let ctx = ui.ctx().clone();
-        let pal = self.theme.palette();
-        let labels: Vec<String> = self.tabs.iter().map(|t| t.label()).collect();
         let active = self.active_tab;
+        let mut tab_items: Vec<(u64, String, f32)> = Vec::with_capacity(self.tabs.len());
+        for tab in self.tabs.iter_mut() {
+            let appear_id = Id::unique(("zfontvn_tab_appear", tab.id));
+            if !tab.anim_inited {
+                ctx.animate_bool_with_time(appear_id, false, 0.0);
+                tab.anim_inited = true;
+            }
+            let appear = ctx.animate_bool_with_time(appear_id, true, 0.16);
+            tab_items.push((tab.id, tab.label(), appear));
+        }
         let mut action: Option<TabAction> = None;
 
         egui::Panel::top("tab_bar")
@@ -562,18 +506,38 @@ impl FontVnApp {
                 ScrollArea::horizontal()
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        let mut active_span: Option<(f32, f32, f32)> = None;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
-                            for (i, label) in labels.iter().enumerate() {
-                                if let Some(a) = draw_tab(ui, &pal, i, label, i == active) {
-                                    action = Some(a);
+                            for (i, (tab_id, label, appear)) in tab_items.iter().enumerate() {
+                                let (act, rect) =
+                                    draw_tab(ui, pal, i, *tab_id, label, i == active, *appear);
+                                if i == active {
+                                    active_span = Some((rect.left(), rect.right(), rect.top()));
+                                }
+                                if act.is_some() {
+                                    action = act;
                                 }
                             }
-                            ui.add_space(8.0);
-                            if draw_add_tab_button(ui, &pal).clicked() {
+                            ui.add_space(6.0);
+                            if draw_add_tab_button(ui, pal).clicked() {
                                 action = Some(TabAction::Add);
                             }
                         });
+                        if let Some((x0, x1, top_y)) = active_span {
+                            let sx0 =
+                                ctx.animate_value_with_time(Id::unique("zfontvn_tab_ind_x0"), x0, 0.18);
+                            let sx1 =
+                                ctx.animate_value_with_time(Id::unique("zfontvn_tab_ind_x1"), x1, 0.18);
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(sx0, top_y),
+                                    Pos2::new(sx1, top_y + 2.0),
+                                ),
+                                0.0,
+                                pal.accent,
+                            );
+                        }
                     });
             });
 
@@ -585,56 +549,35 @@ impl FontVnApp {
         }
     }
 
-    fn render_top_toolbar(&mut self, ui: &mut Ui) {
+    fn render_top_toolbar(&mut self, ui: &mut Ui, pal: &Palette) {
         let ctx = ui.ctx().clone();
-        let pal = self.theme.palette();
         let preview_font_id = match self.tabs.get(self.active_tab) {
-            Some(t) if t.preview_ready => FontId::new(16.5, t.family.clone()),
-            _ => FontId::proportional(14.5),
+            Some(t) if t.preview_ready => FontId::new(30.0, t.family.clone()),
+            _ => FontId::proportional(26.0),
         };
-        let (lbl_open, lbl_auto, lbl_export, lbl_export_all, lbl_theme, lbl_lang) =
-            match self.lang {
-                Lang::Vi => (
-                    "Mo font",
-                    "Tu dong Viet hoa",
-                    "Xuat _VN.ttf",
-                    "Xuat tat ca",
-                    match self.theme {
-                        ThemeMode::Dark => "Toi",
-                        ThemeMode::Light => "Sang",
-                    },
-                    "VI",
-                ),
-                Lang::En => (
-                    "Open",
-                    "Auto Localize",
-                    "Export _VN.ttf",
-                    "Export All",
-                    match self.theme {
-                        ThemeMode::Dark => "Dark",
-                        ThemeMode::Light => "Light",
-                    },
-                    "EN",
-                ),
-            };
+        let lbl_theme = match self.theme {
+            ThemeMode::Dark => "Sang",
+            ThemeMode::Light => "Toi",
+        };
+        let show_export_all = self.tabs.len() > 1;
 
         let top_frame = Frame::NONE
             .fill(pal.bg_surface)
-            .inner_margin(Margin::symmetric(18, 12));
+            .inner_margin(Margin::symmetric(14, 10));
 
         egui::Panel::top("top_toolbar")
             .frame(top_frame)
             .show_separator_line(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
                     let mut brand = LayoutJob::default();
                     brand.append(
                         "ZFontVN",
                         0.0,
                         TextFormat {
-                            font_id: FontId::proportional(19.0),
+                            font_id: FontId::proportional(17.5),
                             color: pal.text_primary,
                             ..Default::default()
                         },
@@ -643,100 +586,112 @@ impl FontVnApp {
                         ".",
                         0.0,
                         TextFormat {
-                            font_id: FontId::proportional(19.0),
+                            font_id: FontId::proportional(17.5),
                             color: pal.accent,
                             ..Default::default()
                         },
                     );
                     ui.label(brand);
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
 
-                    if draw_secondary_button(ui, &pal, lbl_open, false).clicked() {
+                    if draw_secondary_button(ui, pal, "Mo font", false).clicked() {
                         self.action_open_dialog(&ctx);
                     }
 
-                    if draw_primary_pill_button(ui, &pal, lbl_auto).clicked() {
+                    if draw_primary_pill_button(ui, pal, "Tu dong Viet hoa").clicked() {
                         self.action_auto_vietnamize(&ctx);
                     }
 
-                    if draw_primary_pill_button(ui, &pal, lbl_export).clicked() {
+                    if draw_primary_pill_button(ui, pal, "Xuat _VN.ttf").clicked() {
                         self.action_export_ttf();
                     }
 
-                    if draw_secondary_button(ui, &pal, lbl_export_all, false).clicked() {
+                    if show_export_all && draw_secondary_button(ui, pal, "Xuat tat ca", false).clicked()
+                    {
                         self.action_export_all();
                     }
 
-                    let right_reserve = measure_secondary_button_width(ui, lbl_theme)
-                        + measure_secondary_button_width(ui, lbl_lang)
-                        + 34.0;
-                    let preview_w = (ui.available_width() - right_reserve).max(120.0);
+                    let spacer_w =
+                        (ui.available_width() - measure_secondary_button_width(ui, lbl_theme) - 4.0)
+                            .max(0.0);
+                    ui.add_space(spacer_w);
 
-                    Frame::NONE
-                        .fill(pal.bg_main)
-                        .stroke(Stroke::new(1.0, pal.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
+                    if draw_secondary_button(ui, pal, lbl_theme, false).clicked() {
+                        self.toggle_theme();
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                Frame::NONE
+                    .fill(pal.bg_log)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_height(38.0);
+                        ui.centered_and_justified(|ui| {
                             ui.add(
                                 TextEdit::singleline(&mut self.preview_text)
                                     .frame(Frame::NONE)
                                     .font(preview_font_id)
                                     .text_color(pal.text_primary)
-                                    .desired_width(preview_w - 24.0),
+                                    .desired_width(f32::INFINITY),
                             );
                         });
-
-                    if draw_secondary_button(ui, &pal, lbl_theme, false).clicked() {
-                        self.toggle_theme(&ctx);
-                    }
-
-                    if draw_secondary_button(ui, &pal, lbl_lang, false).clicked() {
-                        self.toggle_lang();
-                    }
-                });
+                    });
             });
     }
 
-    fn render_bottom_log(&mut self, ui: &mut Ui) {
+    fn render_bottom_log(&mut self, ui: &mut Ui, pal: &Palette) {
         let ctx = ui.ctx().clone();
-        let pal = self.theme.palette();
-        let (lbl_clear, lbl_copy) = match self.lang {
-            Lang::Vi => ("Xoa log", "Copy log"),
-            Lang::En => ("Clear log", "Copy log"),
-        };
+        let line_count = self.logger.lines().len();
+        if line_count < self.logger_seen_count {
+            self.logger_seen_count = 0;
+        }
+        for i in self.logger_seen_count..line_count {
+            ctx.animate_bool_with_time(Id::unique(("zfontvn_log_line", i)), false, 0.0);
+        }
+        self.logger_seen_count = line_count;
+
         let log_frame = Frame::NONE
             .fill(pal.bg_log)
-            .inner_margin(Margin::symmetric(16, 10));
+            .inner_margin(Margin::symmetric(14, 8));
 
         egui::Panel::bottom("bottom_log_panel")
             .resizable(true)
-            .default_size(165.0)
-            .min_size(88.0)
+            .default_size(150.0)
+            .min_size(80.0)
             .frame(log_frame)
             .show_separator_line(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    if draw_small_outline_button(ui, &pal, lbl_clear).clicked() {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    if draw_small_outline_button(ui, pal, "Xoa log").clicked() {
                         self.logger.clear();
+                        self.logger_seen_count = 0;
                     }
-                    if draw_small_outline_button(ui, &pal, lbl_copy).clicked() {
+                    if draw_small_outline_button(ui, pal, "Copy log").clicked() {
                         ctx.copy_text(self.logger.full_text());
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(5.0);
                 paint_horizontal_rule(ui, pal.border);
-                ui.add_space(6.0);
+                ui.add_space(5.0);
 
                 let should_scroll = self.logger.take_dirty_scroll();
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        for line in self.logger.lines() {
-                            let color = if line.contains("[ERR]") {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for (i, line) in self.logger.lines().iter().enumerate() {
+                            let alpha = ctx.animate_bool_with_time(
+                                Id::unique(("zfontvn_log_line", i)),
+                                true,
+                                0.16,
+                            );
+                            let base_color = if line.contains("[ERR]") {
                                 pal.accent
                             } else if line.contains("[WARN]") {
                                 pal.text_primary
@@ -746,7 +701,7 @@ impl FontVnApp {
                             ui.label(
                                 RichText::new(line)
                                     .text_style(TextStyle::Monospace)
-                                    .color(color),
+                                    .color(scale_alpha(base_color, alpha)),
                             );
                         }
                         if should_scroll {
@@ -756,49 +711,46 @@ impl FontVnApp {
             });
     }
 
-    fn render_left_char_list(&mut self, ui: &mut Ui) {
+    fn render_left_char_list(&mut self, ui: &mut Ui, pal: &Palette, auto_flash: f32) {
         let ctx = ui.ctx().clone();
-        let pal = self.theme.palette();
-        let lang = self.lang;
         let active = self.active_tab;
         let mut refresh_after_select = false;
         let left_frame = Frame::NONE
             .fill(pal.bg_main)
-            .inner_margin(Margin::symmetric(12, 12));
+            .inner_margin(Margin::symmetric(8, 8));
 
         egui::Panel::left("left_char_panel")
             .resizable(true)
-            .default_size(216.0)
-            .min_size(170.0)
+            .default_size(198.0)
+            .min_size(156.0)
             .frame(left_frame)
             .show_separator_line(true)
             .show(ui, |ui| {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        let card_width = (ui.available_width() - 4.0).max(120.0);
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let row_width = (ui.available_width() - 2.0).max(110.0);
 
                         if let Some(tab) = self.tabs.get_mut(active) {
                             let mut clicked_idx = None;
                             for (idx, entry) in tab.project.entries.iter().enumerate() {
-                                let (status_str, status_color) = match (entry.status, lang) {
-                                    (CharStatus::Co, Lang::Vi) => ("CO", pal.text_secondary),
-                                    (CharStatus::Co, Lang::En) => ("HAS", pal.text_secondary),
-                                    (CharStatus::TuGhep, Lang::Vi) => ("TU GHEP", pal.accent),
-                                    (CharStatus::TuGhep, Lang::En) => ("AUTO", pal.accent),
-                                    (CharStatus::Thieu, Lang::Vi) => ("THIEU", pal.text_primary),
-                                    (CharStatus::Thieu, Lang::En) => ("MISS", pal.text_primary),
+                                let (status_str, status_color, flash_t) = match entry.status {
+                                    CharStatus::Co => ("CO", pal.text_secondary, 0.0),
+                                    CharStatus::TuGhep => ("TU GHEP", pal.accent, auto_flash),
+                                    CharStatus::Thieu => ("THIEU", pal.text_primary, 0.0),
                                 };
                                 let selected = tab.selected_idx == idx;
-                                if draw_char_card(
+                                if draw_char_row(
                                     ui,
-                                    &pal,
-                                    card_width,
+                                    pal,
+                                    idx,
+                                    row_width,
                                     entry.spec.ch,
                                     status_str,
                                     status_color,
                                     selected,
+                                    flash_t,
                                 )
                                 .clicked()
                                 {
@@ -813,19 +765,17 @@ impl FontVnApp {
                                 tab.sync_active_part();
                             }
                         } else {
-                            let miss = match lang {
-                                Lang::Vi => "THIEU",
-                                Lang::En => "MISS",
-                            };
-                            for spec in crate::vn_chars::VN_CHARS.iter() {
-                                draw_char_card(
+                            for (idx, spec) in crate::vn_chars::VN_CHARS.iter().enumerate() {
+                                draw_char_row(
                                     ui,
-                                    &pal,
-                                    card_width,
+                                    pal,
+                                    idx,
+                                    row_width,
                                     spec.ch,
-                                    miss,
+                                    "THIEU",
                                     pal.text_primary,
                                     false,
+                                    0.0,
                                 );
                             }
                         }
@@ -836,13 +786,30 @@ impl FontVnApp {
         }
     }
 
-    fn render_center_canvas(&mut self, ui: &mut Ui) {
+    fn render_center_canvas(&mut self, ui: &mut Ui, pal: &Palette) {
         let ctx = ui.ctx().clone();
-        let pal = self.theme.palette();
-        let lang = self.lang;
         let active = self.active_tab;
         let mut need_refresh_preview = false;
         let center_frame = Frame::NONE.fill(pal.bg_main);
+
+        let cur_key = self
+            .tabs
+            .get(active)
+            .map(|t| (t.id, t.selected_idx));
+        if cur_key != self.last_canvas_key {
+            self.last_canvas_key = cur_key;
+            self.canvas_anim_inited = false;
+        }
+        let glyph_anim = if cur_key.is_some() {
+            let aid = Id::unique("zfontvn_canvas_glyph_in");
+            if !self.canvas_anim_inited {
+                ctx.animate_bool_with_time(aid, false, 0.0);
+                self.canvas_anim_inited = true;
+            }
+            ctx.animate_bool_with_time(aid, true, 0.15)
+        } else {
+            1.0
+        };
 
         egui::CentralPanel::default()
             .frame(center_frame)
@@ -853,19 +820,15 @@ impl FontVnApp {
                         if entry.status == CharStatus::TuGhep {
                             Frame::NONE
                                 .fill(pal.bg_main)
-                                .inner_margin(Margin::symmetric(16, 10))
+                                .inner_margin(Margin::symmetric(12, 6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                                        let mark_prefix = match lang {
-                                            Lang::Vi => "Dau",
-                                            Lang::En => "Mark",
-                                        };
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                         if let Some(ms) = entry.mod_slot {
-                                            let label = format!("{} {}", mark_prefix, ms.label());
-                                            if draw_secondary_button(
+                                            let label = format!("Dau {}", ms.label());
+                                            if draw_compact_chip_button(
                                                 ui,
-                                                &pal,
+                                                pal,
                                                 &label,
                                                 tab.active_part == ActivePart::Modifier,
                                             )
@@ -875,10 +838,10 @@ impl FontVnApp {
                                             }
                                         }
                                         if let Some(ts) = entry.tone_slot {
-                                            let label = format!("{} {}", mark_prefix, ts.label());
-                                            if draw_secondary_button(
+                                            let label = format!("Dau {}", ts.label());
+                                            if draw_compact_chip_button(
                                                 ui,
-                                                &pal,
+                                                pal,
                                                 &label,
                                                 tab.active_part == ActivePart::Tone,
                                             )
@@ -890,11 +853,7 @@ impl FontVnApp {
                                         if entry.mod_offset != entry.default_mod_offset
                                             || entry.tone_offset != entry.default_tone_offset
                                         {
-                                            let reset_lbl = match lang {
-                                                Lang::Vi => "Dat lai",
-                                                Lang::En => "Reset",
-                                            };
-                                            if draw_secondary_button(ui, &pal, reset_lbl, false)
+                                            if draw_compact_chip_button(ui, pal, "Dat lai", false)
                                                 .clicked()
                                             {
                                                 entry.mod_offset = entry.default_mod_offset;
@@ -921,7 +880,7 @@ impl FontVnApp {
                     let y_top = proj.ascender.max(proj.cap_height + upem_f * 0.42);
                     let y_bot = proj.descender.min(-upem_f * 0.28);
                     let total_h = (y_top - y_bot).max(upem_f);
-                    let scale = ((rect.height() * 0.76) / total_h)
+                    let base_scale = ((rect.height() * 0.76) / total_h)
                         .min((rect.width() * 0.70) / upem_f)
                         .max(0.05);
 
@@ -930,11 +889,14 @@ impl FontVnApp {
                         .get(tab.selected_idx)
                         .map(|e| e.advance as f32)
                         .unwrap_or(upem_f * 0.5);
-                    let origin_x = rect.center().x - (adv * 0.5) * scale;
-                    let baseline_y = rect.top() + rect.height() * 0.13 + y_top * scale;
+                    let base_origin_x = rect.center().x - (adv * 0.5) * base_scale;
+                    let base_baseline_y = rect.top() + rect.height() * 0.13 + y_top * base_scale;
 
-                    let to_screen = |fx: f32, fy: f32| -> Pos2 {
-                        Pos2::new(origin_x + fx * scale, baseline_y - fy * scale)
+                    let to_screen_guide = |fx: f32, fy: f32| -> Pos2 {
+                        Pos2::new(
+                            base_origin_x + fx * base_scale,
+                            base_baseline_y - fy * base_scale,
+                        )
                     };
 
                     for (fy, tag) in [
@@ -942,25 +904,38 @@ impl FontVnApp {
                         (proj.x_height, "xH"),
                         (proj.cap_height, "capH"),
                     ] {
-                        let sy = to_screen(0.0, fy).y;
+                        let sy = to_screen_guide(0.0, fy).y;
                         if sy >= rect.top() && sy <= rect.bottom() {
                             painter.hline(rect.x_range(), sy, Stroke::new(1.0, pal.border));
                             painter.text(
-                                Pos2::new(rect.left() + 14.0, sy - 4.0),
+                                Pos2::new(rect.left() + 12.0, sy - 4.0),
                                 Align2::LEFT_BOTTOM,
                                 tag,
-                                FontId::monospace(11.0),
+                                FontId::monospace(10.5),
                                 pal.text_secondary,
                             );
                         }
                     }
 
                     for fx in [0.0, adv] {
-                        let sx = to_screen(fx, 0.0).x;
+                        let sx = to_screen_guide(fx, 0.0).x;
                         if sx >= rect.left() && sx <= rect.right() {
                             painter.vline(sx, rect.y_range(), Stroke::new(1.0, pal.border));
                         }
                     }
+
+                    let zoom = emath::lerp(0.96..=1.0, glyph_anim);
+                    let scale = base_scale * zoom;
+                    let pivot_x = adv * 0.5;
+                    let pivot_y = proj.cap_height * 0.5;
+                    let origin_x = base_origin_x + pivot_x * (base_scale - scale);
+                    let baseline_y = base_baseline_y - pivot_y * (base_scale - scale);
+
+                    let drag_t = ctx.animate_bool_with_time(
+                        Id::unique("zfontvn_canvas_drag"),
+                        response.dragged(),
+                        0.12,
+                    );
 
                     let mut mod_screen_rect: Option<Rect> = None;
                     let mut tone_screen_rect: Option<Rect> = None;
@@ -975,8 +950,8 @@ impl FontVnApp {
                                     origin_x,
                                     baseline_y,
                                     scale,
-                                    pal.canvas_base_fill,
-                                    Stroke::new(1.8, pal.text_primary),
+                                    scale_alpha(pal.canvas_base_fill, glyph_anim),
+                                    Stroke::new(1.5, scale_alpha(pal.text_primary, glyph_anim)),
                                 );
                             }
                             CharStatus::Thieu => {
@@ -987,8 +962,8 @@ impl FontVnApp {
                                     origin_x,
                                     baseline_y,
                                     scale,
-                                    pal.canvas_dim_fill,
-                                    Stroke::new(1.4, pal.text_secondary),
+                                    scale_alpha(pal.canvas_dim_fill, glyph_anim),
+                                    Stroke::new(1.3, scale_alpha(pal.text_secondary, glyph_anim)),
                                 );
                             }
                             CharStatus::TuGhep => {
@@ -999,8 +974,8 @@ impl FontVnApp {
                                     origin_x,
                                     baseline_y,
                                     scale,
-                                    pal.canvas_base_fill,
-                                    Stroke::new(1.8, pal.text_primary),
+                                    scale_alpha(pal.canvas_base_fill, glyph_anim),
+                                    Stroke::new(1.5, scale_alpha(pal.text_primary, glyph_anim)),
                                 );
 
                                 if let Some(ms) = entry.mod_slot {
@@ -1011,6 +986,16 @@ impl FontVnApp {
                                             entry.mod_offset.1 as f64,
                                         );
                                         let is_sel = tab.active_part == ActivePart::Modifier;
+                                        let mark_fill = if is_sel {
+                                            lerp_color(pal.accent, pal.accent_hover, drag_t)
+                                        } else {
+                                            pal.canvas_inactive_mark
+                                        };
+                                        let mark_stroke = if is_sel {
+                                            lerp_color(pal.accent, pal.text_primary, drag_t * 0.45)
+                                        } else {
+                                            pal.text_primary
+                                        };
                                         draw_bezpath_on_canvas(
                                             &painter,
                                             rect,
@@ -1018,18 +1003,14 @@ impl FontVnApp {
                                             origin_x,
                                             baseline_y,
                                             scale,
-                                            if is_sel {
-                                                pal.accent
-                                            } else {
-                                                pal.canvas_inactive_mark
-                                            },
+                                            scale_alpha(mark_fill, glyph_anim),
                                             Stroke::new(
-                                                if is_sel { 2.4 } else { 1.6 },
                                                 if is_sel {
-                                                    pal.accent
+                                                    emath::lerp(1.8..=2.4, drag_t)
                                                 } else {
-                                                    pal.text_primary
+                                                    1.4
                                                 },
+                                                scale_alpha(mark_stroke, glyph_anim),
                                             ),
                                         );
                                         if let Some(bb) = path_bbox(&mp) {
@@ -1038,9 +1019,12 @@ impl FontVnApp {
                                             mod_screen_rect = Some(sr);
                                             if is_sel {
                                                 painter.rect_stroke(
-                                                    sr.expand(5.0),
+                                                    sr.expand(emath::lerp(4.0..=7.0, drag_t)),
                                                     CornerRadius::same(4),
-                                                    Stroke::new(1.0, pal.accent),
+                                                    Stroke::new(
+                                                        emath::lerp(1.0..=1.5, drag_t),
+                                                        scale_alpha(pal.accent, glyph_anim),
+                                                    ),
                                                     StrokeKind::Outside,
                                                 );
                                             }
@@ -1056,6 +1040,16 @@ impl FontVnApp {
                                             entry.tone_offset.1 as f64,
                                         );
                                         let is_sel = tab.active_part == ActivePart::Tone;
+                                        let mark_fill = if is_sel {
+                                            lerp_color(pal.accent, pal.accent_hover, drag_t)
+                                        } else {
+                                            pal.canvas_inactive_mark
+                                        };
+                                        let mark_stroke = if is_sel {
+                                            lerp_color(pal.accent, pal.text_primary, drag_t * 0.45)
+                                        } else {
+                                            pal.text_primary
+                                        };
                                         draw_bezpath_on_canvas(
                                             &painter,
                                             rect,
@@ -1063,18 +1057,14 @@ impl FontVnApp {
                                             origin_x,
                                             baseline_y,
                                             scale,
-                                            if is_sel {
-                                                pal.accent
-                                            } else {
-                                                pal.canvas_inactive_mark
-                                            },
+                                            scale_alpha(mark_fill, glyph_anim),
                                             Stroke::new(
-                                                if is_sel { 2.4 } else { 1.6 },
                                                 if is_sel {
-                                                    pal.accent
+                                                    emath::lerp(1.8..=2.4, drag_t)
                                                 } else {
-                                                    pal.text_primary
+                                                    1.4
                                                 },
+                                                scale_alpha(mark_stroke, glyph_anim),
                                             ),
                                         );
                                         if let Some(bb) = path_bbox(&tp) {
@@ -1083,9 +1073,12 @@ impl FontVnApp {
                                             tone_screen_rect = Some(sr);
                                             if is_sel {
                                                 painter.rect_stroke(
-                                                    sr.expand(5.0),
+                                                    sr.expand(emath::lerp(4.0..=7.0, drag_t)),
                                                     CornerRadius::same(4),
-                                                    Stroke::new(1.0, pal.accent),
+                                                    Stroke::new(
+                                                        emath::lerp(1.0..=1.5, drag_t),
+                                                        scale_alpha(pal.accent, glyph_anim),
+                                                    ),
                                                     StrokeKind::Outside,
                                                 );
                                             }
@@ -1120,8 +1113,8 @@ impl FontVnApp {
                                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                                 let target = self.drag_target.unwrap_or(tab.active_part);
                                 let delta = response.drag_delta();
-                                self.drag_accum.x += delta.x / scale;
-                                self.drag_accum.y += -delta.y / scale;
+                                self.drag_accum.x += delta.x / base_scale;
+                                self.drag_accum.y += -delta.y / base_scale;
                                 let step_x = self.drag_accum.x.trunc() as i16;
                                 let step_y = self.drag_accum.y.trunc() as i16;
                                 if step_x != 0 || step_y != 0 {
@@ -1181,10 +1174,11 @@ impl FontVnApp {
                         };
                         draw_canvas_hud(
                             &painter,
-                            &pal,
+                            pal,
                             rect,
                             &hud_text,
                             entry.status == CharStatus::TuGhep,
+                            drag_t,
                         );
                     }
                 } else {
@@ -1211,14 +1205,22 @@ impl eframe::App for FontVnApp {
                 tab.pending_ready = false;
             }
         }
+        let pal = self.current_palette(&ctx);
+        let flash_id = Id::unique("zfontvn_auto_flash");
+        if self.auto_flash_trigger {
+            ctx.animate_bool_with_time(flash_id, true, 0.0);
+            self.auto_flash_trigger = false;
+        }
+        let auto_flash = ctx.animate_bool_with_time(flash_id, false, 0.22);
+
         self.handle_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_keyboard_nudge(&ctx);
-        self.render_tab_bar(ui);
-        self.render_top_toolbar(ui);
-        self.render_bottom_log(ui);
-        self.render_left_char_list(ui);
-        self.render_center_canvas(ui);
+        self.render_tab_bar(ui, &pal);
+        self.render_top_toolbar(ui, &pal);
+        self.render_bottom_log(ui, &pal);
+        self.render_left_char_list(ui, &pal, auto_flash);
+        self.render_center_canvas(ui, &pal);
     }
 }
 
@@ -1226,22 +1228,24 @@ fn draw_tab(
     ui: &mut Ui,
     pal: &Palette,
     index: usize,
+    tab_id: u64,
     label: &str,
     active: bool,
-) -> Option<TabAction> {
-    let font_id = FontId::proportional(13.5);
+    appear: f32,
+) -> (Option<TabAction>, Rect) {
+    let font_id = FontId::proportional(13.0);
     let size_galley =
         ui.painter()
             .layout_no_wrap(label.to_owned(), font_id.clone(), pal.text_primary);
-    let width = (size_galley.size().x + 16.0 + 36.0).max(120.0);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+    let width = (size_galley.size().x + 44.0).max(112.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
     let close_rect = Rect::from_center_size(
-        Pos2::new(rect.right() - 18.0, rect.center().y),
-        Vec2::splat(22.0),
+        Pos2::new(rect.right() - 15.0, rect.center().y),
+        Vec2::splat(20.0),
     );
     let close_response = ui.interact(
         close_rect,
-        ui.scope_id().with(("zfontvn_tab_close", index)),
+        ui.scope_id().with(("zfontvn_tab_close", tab_id)),
         Sense::click(),
     );
 
@@ -1250,26 +1254,42 @@ fn draw_tab(
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let text_color = if active || hovered {
-            pal.text_primary
-        } else {
-            pal.text_secondary
-        };
+        let hov_t = ui.ctx().animate_bool_with_time(
+            Id::unique(("zfontvn_tab_hov", tab_id)),
+            hovered,
+            0.12,
+        );
+        let act_t = ui.ctx().animate_bool_with_time(
+            Id::unique(("zfontvn_tab_act", tab_id)),
+            active,
+            0.14,
+        );
+        let close_hov_t = ui.ctx().animate_bool_with_time(
+            Id::unique(("zfontvn_tab_x_hov", tab_id)),
+            close_response.hovered(),
+            0.12,
+        );
+        let bg = lerp_color(
+            lerp_color(pal.bg_main, pal.bg_surface_hover, hov_t * 0.6),
+            pal.bg_surface,
+            act_t,
+        );
+        let text_color = scale_alpha(
+            lerp_color(pal.text_secondary, pal.text_primary, hov_t.max(act_t)),
+            appear,
+        );
         let galley = ui
             .painter()
             .layout_no_wrap(label.to_owned(), font_id, text_color);
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, if active { pal.bg_surface } else { pal.bg_main });
-        if active {
-            painter.rect_filled(
-                Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)),
-                0.0,
-                pal.accent,
-            );
-        }
-        painter.vline(rect.right(), rect.y_range(), Stroke::new(1.0, pal.border));
+        painter.rect_filled(rect, 0.0, bg);
+        painter.vline(
+            rect.right(),
+            rect.y_range(),
+            Stroke::new(1.0, scale_alpha(pal.border, appear)),
+        );
         painter.galley(
-            Pos2::new(rect.left() + 16.0, rect.center().y - galley.size().y * 0.5),
+            Pos2::new(rect.left() + 12.0, rect.center().y - galley.size().y * 0.5),
             galley,
             text_color,
         );
@@ -1277,45 +1297,47 @@ fn draw_tab(
             close_rect.center(),
             Align2::CENTER_CENTER,
             "x",
-            FontId::monospace(13.0),
-            if close_response.hovered() {
-                pal.accent
-            } else {
-                pal.text_secondary
-            },
+            FontId::monospace(12.0),
+            scale_alpha(
+                lerp_color(pal.text_secondary, pal.accent, close_hov_t),
+                appear,
+            ),
         );
     }
 
-    if close_response.clicked() || response.middle_clicked() {
+    let action = if close_response.clicked() || response.middle_clicked() {
         Some(TabAction::Close(index))
     } else if response.clicked() {
         Some(TabAction::Select(index))
     } else {
         None
-    }
+    };
+    (action, rect)
 }
 
 fn draw_add_tab_button(ui: &mut Ui, pal: &Palette) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
     if ui.is_rect_visible(rect) {
         if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let border = if response.hovered() {
-            pal.accent
-        } else {
-            pal.border
-        };
-        let cr = CornerRadius::same(6);
+        let hov_t = ui.ctx().animate_bool_with_time(
+            response.id.with("hov"),
+            response.hovered(),
+            0.12,
+        );
+        let fill = lerp_color(pal.bg_surface, pal.bg_surface_hover, hov_t);
+        let border = lerp_color(pal.border, pal.accent, hov_t);
+        let cr = CornerRadius::same(4);
         let painter = ui.painter();
-        painter.rect_filled(rect, cr, pal.bg_surface);
+        painter.rect_filled(rect, cr, fill);
         painter.rect_stroke(rect, cr, Stroke::new(1.0, border), StrokeKind::Inside);
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             "+",
-            FontId::monospace(15.0),
-            pal.text_primary,
+            FontId::monospace(13.5),
+            lerp_color(pal.text_secondary, pal.text_primary, hov_t),
         );
     }
     response
@@ -1333,14 +1355,19 @@ fn apply_theme_style(ctx: &egui::Context, pal: Palette) {
     visuals.window_stroke = Stroke::new(1.0, pal.border);
     visuals.extreme_bg_color = pal.bg_main;
     visuals.faint_bg_color = pal.bg_log;
-    visuals.text_edit_bg_color = Some(pal.bg_main);
+    visuals.text_edit_bg_color = Some(pal.bg_log);
     visuals.override_text_color = None;
     visuals.weak_text_color = Some(pal.text_secondary);
     visuals.warn_fg_color = pal.text_primary;
     visuals.error_fg_color = pal.accent;
     visuals.hyperlink_color = pal.accent;
 
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0xFF, 0x45, 0x00, 75);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(
+        pal.accent.r(),
+        pal.accent.g(),
+        pal.accent.b(),
+        65,
+    );
     visuals.selection.stroke = Stroke::new(1.0, pal.accent);
     visuals.text_cursor.stroke = Stroke::new(1.5, pal.accent);
 
@@ -1348,54 +1375,54 @@ fn apply_theme_style(ctx: &egui::Context, pal: Palette) {
     visuals.widgets.noninteractive.weak_bg_fill = pal.bg_surface;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text_primary);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.inactive.bg_fill = pal.bg_surface;
     visuals.widgets.inactive.weak_bg_fill = pal.bg_surface;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text_primary);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.hovered.bg_fill = pal.bg_surface_hover;
     visuals.widgets.hovered.weak_bg_fill = pal.bg_surface_hover;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.text_primary);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.active.bg_fill = pal.bg_surface_hover;
     visuals.widgets.active.weak_bg_fill = pal.bg_surface_hover;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, pal.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, pal.accent);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.open = visuals.widgets.hovered;
 
     ctx.set_visuals(visuals);
 
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        style.spacing.item_spacing = Vec2::new(6.0, 6.0);
+        style.spacing.button_padding = Vec2::new(10.0, 5.0);
         style.spacing.scroll.bar_width = 5.0;
     });
 }
 
 fn measure_secondary_button_width(ui: &Ui, label: &str) -> f32 {
-    let font_id = FontId::proportional(13.5);
+    let font_id = FontId::proportional(13.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font_id, Color32::WHITE);
-    galley.size().x + 28.0
+    galley.size().x + 22.0
 }
 
 fn draw_primary_pill_button(ui: &mut Ui, pal: &Palette, label: &str) -> Response {
-    let font_id = FontId::proportional(13.5);
+    let font_id = FontId::proportional(13.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font_id, pal.pill_text);
-    let pad = Vec2::new(18.0, 8.0);
+        .layout_no_wrap(label.to_owned(), font_id, pal.accent_text);
+    let pad = Vec2::new(12.0, 6.0);
     let desired = Vec2::new(
         galley.size().x + pad.x * 2.0,
-        (galley.size().y + pad.y * 2.0).max(34.0),
+        (galley.size().y + pad.y * 2.0).max(28.0),
     );
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
@@ -1403,39 +1430,42 @@ fn draw_primary_pill_button(ui: &mut Ui, pal: &Palette, label: &str) -> Response
         if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let fill = if response.is_pointer_button_down_on() {
-            pal.text_primary
-        } else if response.hovered() {
-            pal.accent_hover
-        } else {
-            pal.accent
-        };
-        let text_col = if response.is_pointer_button_down_on() {
-            pal.bg_main
-        } else {
-            pal.pill_text
-        };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(255), fill);
+        let hov_t = ui.ctx().animate_bool_with_time(
+            response.id.with("hov"),
+            response.hovered(),
+            0.12,
+        );
+        let press_t = ui.ctx().animate_bool_with_time(
+            response.id.with("press"),
+            response.is_pointer_button_down_on(),
+            0.08,
+        );
+        let fill = lerp_color(
+            lerp_color(pal.accent, pal.accent_hover, hov_t),
+            pal.text_primary,
+            press_t,
+        );
+        let text_col = lerp_color(pal.accent_text, pal.bg_main, press_t);
+        let cr = CornerRadius::same(4);
+        ui.painter().rect_filled(rect, cr, fill);
         let text_pos = rect.center() - galley.size() * 0.5;
         ui.painter().galley(text_pos, galley.clone(), text_col);
         ui.painter()
-            .galley(text_pos + Vec2::new(0.45, 0.0), galley, text_col);
+            .galley(text_pos + Vec2::new(0.4, 0.0), galley, text_col);
     }
 
     response
 }
 
 fn draw_secondary_button(ui: &mut Ui, pal: &Palette, label: &str, active: bool) -> Response {
-    let font_id = FontId::proportional(13.5);
-    let text_color = if active { pal.accent } else { pal.text_primary };
+    let font_id = FontId::proportional(13.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font_id, text_color);
-    let pad = Vec2::new(14.0, 8.0);
+        .layout_no_wrap(label.to_owned(), font_id, pal.text_primary);
+    let pad = Vec2::new(11.0, 6.0);
     let desired = Vec2::new(
         galley.size().x + pad.x * 2.0,
-        (galley.size().y + pad.y * 2.0).max(34.0),
+        (galley.size().y + pad.y * 2.0).max(28.0),
     );
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
@@ -1443,17 +1473,61 @@ fn draw_secondary_button(ui: &mut Ui, pal: &Palette, label: &str, active: bool) 
         if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let fill = if response.hovered() || active {
-            pal.bg_surface_hover
-        } else {
-            pal.bg_surface
-        };
-        let border_col = if response.hovered() || active {
-            pal.accent
-        } else {
-            pal.border
-        };
-        let cr = CornerRadius::same(8);
+        let hov_t = ui.ctx().animate_bool_with_time(
+            response.id.with("hov"),
+            response.hovered() || active,
+            0.12,
+        );
+        let press_t = ui.ctx().animate_bool_with_time(
+            response.id.with("press"),
+            response.is_pointer_button_down_on(),
+            0.08,
+        );
+        let act_t = ui
+            .ctx()
+            .animate_bool_with_time(response.id.with("act"), active, 0.12);
+        let fill = lerp_color(pal.bg_surface, pal.bg_surface_hover, hov_t.max(press_t));
+        let border_col = lerp_color(pal.border, pal.accent, hov_t.max(press_t));
+        let text_color = lerp_color(pal.text_primary, pal.accent, act_t.max(press_t));
+        let cr = CornerRadius::same(4);
+        ui.painter().rect_filled(rect, cr, fill);
+        ui.painter()
+            .rect_stroke(rect, cr, Stroke::new(1.0, border_col), StrokeKind::Inside);
+        let text_pos = rect.center() - galley.size() * 0.5;
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+
+    response
+}
+
+fn draw_compact_chip_button(ui: &mut Ui, pal: &Palette, label: &str, active: bool) -> Response {
+    let font_id = FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_id, pal.text_primary);
+    let pad = Vec2::new(10.0, 4.0);
+    let desired = Vec2::new(
+        galley.size().x + pad.x * 2.0,
+        (galley.size().y + pad.y * 2.0).max(24.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let hov_t = ui.ctx().animate_bool_with_time(
+            response.id.with("hov"),
+            active || response.hovered(),
+            0.12,
+        );
+        let act_t = ui
+            .ctx()
+            .animate_bool_with_time(response.id.with("act"), active, 0.12);
+        let fill = lerp_color(pal.bg_surface, pal.bg_surface_hover, hov_t);
+        let border_col = lerp_color(pal.border, pal.accent, hov_t);
+        let text_color = lerp_color(pal.text_primary, pal.accent, act_t);
+        let cr = CornerRadius::same(4);
         ui.painter().rect_filled(rect, cr, fill);
         ui.painter()
             .rect_stroke(rect, cr, Stroke::new(1.0, border_col), StrokeKind::Inside);
@@ -1465,14 +1539,14 @@ fn draw_secondary_button(ui: &mut Ui, pal: &Palette, label: &str, active: bool) 
 }
 
 fn draw_small_outline_button(ui: &mut Ui, pal: &Palette, label: &str) -> Response {
-    let font_id = FontId::monospace(12.0);
+    let font_id = FontId::monospace(11.5);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font_id, pal.text_primary);
-    let pad = Vec2::new(11.0, 5.0);
+    let pad = Vec2::new(10.0, 4.0);
     let desired = Vec2::new(
         galley.size().x + pad.x * 2.0,
-        (galley.size().y + pad.y * 2.0).max(26.0),
+        (galley.size().y + pad.y * 2.0).max(24.0),
     );
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
@@ -1480,81 +1554,93 @@ fn draw_small_outline_button(ui: &mut Ui, pal: &Palette, label: &str) -> Respons
         if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let border_col = if response.hovered() {
-            pal.accent
-        } else {
-            pal.border
-        };
-        let fill = if response.hovered() {
-            pal.bg_surface_hover
-        } else {
-            pal.bg_surface
-        };
-        let cr = CornerRadius::same(6);
+        let hov_t = ui.ctx().animate_bool_with_time(
+            response.id.with("hov"),
+            response.hovered(),
+            0.12,
+        );
+        let press_t = ui.ctx().animate_bool_with_time(
+            response.id.with("press"),
+            response.is_pointer_button_down_on(),
+            0.08,
+        );
+        let border_col = lerp_color(pal.border, pal.accent, hov_t.max(press_t));
+        let fill = lerp_color(pal.bg_surface, pal.bg_surface_hover, hov_t.max(press_t));
+        let text_col = lerp_color(pal.text_primary, pal.accent, press_t);
+        let cr = CornerRadius::same(4);
         ui.painter().rect_filled(rect, cr, fill);
         ui.painter()
             .rect_stroke(rect, cr, Stroke::new(1.0, border_col), StrokeKind::Inside);
         let text_pos = rect.center() - galley.size() * 0.5;
-        ui.painter().galley(text_pos, galley, pal.text_primary);
+        ui.painter().galley(text_pos, galley, text_col);
     }
 
     response
 }
 
-fn draw_char_card(
+fn draw_char_row(
     ui: &mut Ui,
     pal: &Palette,
+    idx: usize,
     width: f32,
     ch: char,
     status_text: &str,
     status_color: Color32,
     selected: bool,
+    flash_t: f32,
 ) -> Response {
-    let desired = Vec2::new(width, 38.0);
+    let desired = Vec2::new(width, 30.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
         if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let fill = if selected || response.hovered() {
-            pal.bg_surface_hover
-        } else {
-            pal.bg_surface
-        };
-        let border_color = if selected || response.hovered() {
-            pal.accent
-        } else {
-            pal.border
-        };
-        let cr = CornerRadius::same(8);
-        let painter = ui.painter();
-        painter.rect_filled(rect, cr, fill);
-        painter.rect_stroke(
-            rect,
-            cr,
-            Stroke::new(1.0, border_color),
-            StrokeKind::Inside,
+        let hov_t = ui.ctx().animate_bool_with_time(
+            Id::unique(("zfontvn_row_hov", idx)),
+            response.hovered(),
+            0.12,
         );
+        let sel_t = ui.ctx().animate_bool_with_time(
+            Id::unique(("zfontvn_row_sel", idx)),
+            selected,
+            0.15,
+        );
+        let cr = CornerRadius::same(4);
+        let painter = ui.painter();
+        let bg = lerp_color(
+            lerp_color(Color32::TRANSPARENT, pal.bg_surface_hover, hov_t),
+            lerp_color(pal.bg_surface, pal.accent, flash_t * 0.12),
+            sel_t.max(flash_t * 0.5),
+        );
+        if bg.a() > 0 {
+            painter.rect_filled(rect, cr, bg);
+        }
+        if sel_t > 0.01 {
+            painter.rect_stroke(
+                rect,
+                cr,
+                Stroke::new(1.0, scale_alpha(pal.accent, sel_t)),
+                StrokeKind::Inside,
+            );
+        }
 
-        let ch_color = if selected {
-            pal.accent
-        } else {
-            pal.text_primary
-        };
+        let nudge = emath::lerp(0.0..=3.0, sel_t);
+        let ch_color = lerp_color(pal.text_primary, pal.accent, sel_t);
+        let st_color = lerp_color(status_color, pal.text_primary, flash_t * 0.5);
         painter.text(
-            Pos2::new(rect.left() + 14.0, rect.center().y),
+            Pos2::new(rect.left() + 10.0 + nudge, rect.center().y),
             Align2::LEFT_CENTER,
             ch.to_string(),
-            FontId::proportional(16.5),
+            FontId::proportional(15.0),
             ch_color,
         );
         painter.text(
-            Pos2::new(rect.right() - 14.0, rect.center().y),
+            Pos2::new(rect.right() - 10.0, rect.center().y),
             Align2::RIGHT_CENTER,
             status_text,
-            FontId::monospace(11.5),
-            status_color,
+            FontId::monospace(11.0),
+            st_color,
         );
     }
 
@@ -1588,27 +1674,31 @@ fn draw_canvas_hud(
     canvas_rect: Rect,
     text: &str,
     active_accent: bool,
+    drag_t: f32,
 ) {
-    let font_id = FontId::monospace(12.5);
+    let font_id = FontId::monospace(12.0);
     let text_col = if active_accent {
-        pal.accent
+        lerp_color(pal.accent, pal.text_primary, drag_t * 0.35)
     } else {
         pal.text_secondary
     };
     let galley = painter.layout_no_wrap(text.to_owned(), font_id, text_col);
-    let pad = Vec2::new(14.0, 8.0);
+    let pad = Vec2::new(12.0, 6.0);
     let box_size = galley.size() + pad * 2.0;
     let box_min = Pos2::new(
-        canvas_rect.right() - box_size.x - 16.0,
-        canvas_rect.bottom() - box_size.y - 16.0,
+        canvas_rect.right() - box_size.x - 14.0,
+        canvas_rect.bottom() - box_size.y - 14.0,
     );
     let box_rect = Rect::from_min_size(box_min, box_size);
-    let cr = CornerRadius::same(8);
+    let cr = CornerRadius::same(4);
     painter.rect_filled(box_rect, cr, pal.bg_surface);
     painter.rect_stroke(
         box_rect,
         cr,
-        Stroke::new(1.0, if active_accent { pal.accent } else { pal.border }),
+        Stroke::new(
+            emath::lerp(1.0..=1.4, drag_t),
+            if active_accent { pal.accent } else { pal.border },
+        ),
         StrokeKind::Inside,
     );
     painter.galley(box_rect.min + pad, galley, text_col);
